@@ -1,0 +1,288 @@
+---
+title: "Outcomes of Sepsis and Septic Shock and 90-Day Readmissions in Heart Failure with Preserved Ejection Fraction"
+subtitle: "A National Readmissions Database Study — NRD-C3-IM, Nationwide Readmissions Database, 2017–2022"
+author:
+  - name: Eliza Aisha
+    email: elizaaisha1@gmail.com
+    affiliations:
+      - id: DMC
+        name: Dow University of Health Sciences
+        department: Department of Medicine
+---
+
+```{r}
+#| label: libraries
+#| include: false
+
+library(tidyverse)
+library(arrow)
+library(survey)
+library(srvyr)
+library(gtsummary)
+library(broom.helpers)
+library(scales)
+
+source("./scripts/labels.R")
+```
+
+```{r}
+#| label: setup-design
+#| cache: true
+#| cache.lazy: false
+#| include: false
+
+# TRUE = quick run on a small sample (from sample_testing_data.R).
+# FALSE = the real run on the full cohort. Set to FALSE before the real render.
+TESTING <- FALSE
+
+# This file already only contains the study cohort (index events), built by
+# scripts/prepare_cohort.R from the AHRQ-side pooled linkage file.
+analysis_path <- if (TESTING) {
+  "./nrd_data/NRD_Jun_C3_testing.parquet"
+} else {
+  "./nrd_data/NRD_Jun_C3_analysis.parquet"
+}
+dta <- arrow::read_parquet(analysis_path)
+
+SMALL_CELL_MIN <- 11L
+
+# Turn coded columns into factors with the right reference levels.
+dta <- dta |>
+  mutate(
+    exposure_group = fct_relevel(
+      factor(exposure_group, levels = c("No Heart Failure", "HFpEF")),
+      "No Heart Failure"
+    ),
+    FEMALE         = fct_relevel(factor(FEMALE), "Male"),
+    PAY1           = fct_relevel(factor(PAY1), "Private"),
+    ZIPINC_QRTL    = factor(ZIPINC_QRTL),
+    AWEEKEND       = fct_relevel(factor(AWEEKEND), "Weekday (Mon-Fri)"),
+    is_nonelective = factor(if_else(is_nonelective, "Nonelective", "Elective"),
+                             levels = c("Elective", "Nonelective")),
+    HOSP_BEDSIZE   = fct_relevel(factor(HOSP_BEDSIZE), "Small"),
+    HOSP_UR_TEACH  = factor(HOSP_UR_TEACH),
+    YEAR           = factor(YEAR),
+    across(all_of(COMORBIDITY_VARS),
+           ~ factor(if_else(.x, "Yes", "No"), levels = c("No", "Yes"))),
+    is_rrt                     = factor(if_else(is_rrt, "Yes", "No"), levels = c("No", "Yes")),
+    is_tracheostomy            = factor(if_else(is_tracheostomy, "Yes", "No"), levels = c("No", "Yes")),
+    is_cardioversion           = factor(if_else(is_cardioversion, "Yes", "No"), levels = c("No", "Yes")),
+    Non_Home_Discharge         = factor(Non_Home_Discharge,        levels = c("Home", "Non-home")),
+    readmit_Non_Home_Discharge = factor(readmit_Non_Home_Discharge, levels = c("Home", "Non-home")),
+    readmit_DIED_lab           = factor(readmit_DIED_lab,          levels = c("Survived", "Died")),
+    DIED_lab                   = factor(DIED_lab,                  levels = c("Survived", "Died"))
+  )
+
+# Survey design. Strata/hospitals reset each year, so a stratum is
+# (YEAR x NRD_STRATUM) and a cluster is (YEAR x HOSP_NRD).
+#
+# Built on the cohort file (not the full national denominator) -- the full
+# national file is only needed for readmission linkage, which already
+# happened upstream in AHRQ_NRD/scripts/NRD_Jun_C3.R.
+# "certainty" (rather than "adjust") is required here: with TESTING (10%
+# subsample) or after subsetting to a small exposure arm x readmission-eligible
+# domain, some (YEAR x NRD_STRATUM) strata end up with exactly one observed
+# PSU. "adjust" still errors out of some gtsummary/cardx code paths for that
+# case; "certainty" treats a lonely PSU as contributing zero to the variance
+# for that stratum, which is the standard conservative fallback.
+options(survey.lonely.psu = "certainty")
+options(survey.adjust.domain.lonely = TRUE)
+
+index_design <- dta |>
+  mutate(
+    strata_y = interaction(YEAR, NRD_STRATUM, drop = TRUE),
+    psu_y    = interaction(YEAR, HOSP_NRD,    drop = TRUE)
+  ) |>
+  as_survey_design(ids = psu_y, strata = strata_y, weights = DISCWT, nest = TRUE)
+
+# Readmission-RISK denominator: index-stay survivors only, with a full 90-day
+# follow-up window (rows censored for insufficient follow-up already carry
+# outcome_status == "Censored" and readmitted == 0, which is the correct,
+# conservative treatment for incomplete follow-up under an intention-to-treat-
+# style readmission analysis).
+readmit_eligible_design <- subset(index_design, readmit_eligible)
+
+# Readmission-OUTCOME denominator: only rows with an observed first
+# readmission (used for readmission-stay mortality/LOS/cost/cause tables).
+readmit_design <- subset(index_design, outcome_status == "Readmitted")
+```
+
+## Preamble
+
+### Study Rationale and Objectives
+
+Reference Study: Chebl et al. 2020, [doi:10.3389/fmed.2020.517999](https://doi.org/10.3389/fmed.2020.517999)
+Mohamoud et al. 2024, [doi:10.1016/j.cpcardiol.2024.102696](https://doi.org/10.1016/j.cpcardiol.2024.102696)
+
+Sepsis and septic shock remain leading causes of hospitalization and
+readmission in the United States, and heart failure with preserved ejection
+fraction (HFpEF) is an increasingly prevalent comorbidity among older adults
+admitted with sepsis. Whether HFpEF independently worsens in-hospital and
+post-discharge outcomes after sepsis, beyond the risk conferred by
+comorbidity burden generally, is not well characterized at a national level.
+This study estimates the association between HFpEF and in-hospital mortality,
+secondary index-stay outcomes, and 90-day all-cause readmission among adults
+hospitalized with a primary diagnosis of sepsis or septic shock, compared
+with patients who have no heart-failure diagnosis at all.
+
+### Data Source
+
+This study used the 2017–2022 Nationwide Readmissions Database (NRD),
+sponsored by the Agency for Healthcare Research and Quality's (AHRQ)
+Healthcare Cost and Utilization Project (HCUP). The NRD is a nationally
+representative, all-payer database of U.S. hospital discharges that permits
+tracking of a patient's readmissions to any hospital within the same state
+across a calendar year.
+
+### Study Design
+
+Retrospective cohort study using six discharge-years of the NRD (2017–2022).
+Each qualifying index hospitalization is compared across two exposure groups
+(HFpEF vs. No Heart Failure) for index hospitalization and readmission outcomes, using the NRD's complex survey design to produce nationally
+representative estimates.
+
+### Cohort Identification
+
+Adults (age ≥ 18 years) with a **principal diagnosis** of sepsis or septic shock during the index hospitalization were identified.
+
+### Inclusion / Exclusion Criteria
+
+- **Included:** age ≥ 18 years; principal diagnosis of sepsis/septic shock.
+- **Excluded:** age < 18; any heart-failure diagnosis other than HFpEF
+  (HFrEF, HFmrEF, unspecified HF, right-sided HF, etc. — these patients
+  are neither the exposure group nor a clean unexposed comparator, so they
+  are dropped from the cohort entirely, not merely from one arm.
+- **October–December index admissions** are excluded to permit a complete 90-day follow-up window.
+- **In-hospital death at the index stay** is retained in the baseline and
+  mortality-outcome cohort, but excluded from
+  the 90-day readmission-risk denominator, since a
+  patient who died cannot be readmitted.
+
+Cohort counts (unweighted and weighted) after each step are reported in the
+Cohort Flow table below.
+
+### Exposure Definition
+
+- **HFpEF:** any secondary or principal diagnosis field containing ICD-10-CM
+  `I50.3`.
+- **No Heart Failure:** no heart-failure diagnosis of any kind during the index hospitalization.
+
+### Covariates
+
+- **Demographic:** age, sex, primary payer, ZIP income quartile, weekend admission, nonelective admission. 
+- **Hospital:** bed size, urban/teaching status. 
+- **Comorbidities:** AMI, atrial fibrillation/flutter, cerebrovascular disease, valvular disease, PVD, hypertension, COPD, diabetes, CKD, coagulopathy, anemia, chronic liver disease, smoking, alcohol use disorder, obesity, dementia, malignancy
+
+### Outcome Definitions
+
+- **Index-stay:** in-hospital mortality, renal replacement therapy, tracheostomy, cardioversion, length of stay, inflation-adjusted cost.  
+- **Readmission:** first-qualifying all-cause readmission within 90 days of index discharge, restricted to index-stay survivors with a fully observable 90-day window. Readmission mortality, length of stay, and cost are measured on that first readmission only; subsequent readmissions in the same window are not separately modeled.
+
+### Statistical Analysis
+
+All estimates account for the NRD's complex survey design (`DISCWT` weights,
+`HOSP_NRD` hospital clustering, `NRD_STRATUM` stratification, nested within
+discharge year). Baseline characteristics are compared by exposure group
+using weighted percentages (categorical) and weighted medians (IQR)
+(continuous), with unweighted Ns reported alongside weighted national
+estimates in every table header. Binary outcomes (mortality, RRT,
+readmission) are modeled with survey-weighted logistic regression, unadjusted and adjusted, reported as odds ratios with
+95% CI; covariates are fixed a priori with no stepwise selection. Sparse
+comorbidity cells (< 11 unweighted discharges) trigger sequential dropping of discretionary covariates before refitting. Hospital costs are calculated as (charges × HCUP cost-to-charge ratio), inflated to 2022 dollars via the CPI-Medical index.
+
+Consistent with HCUP data-use guidance, any table cell built on fewer than 11
+unweighted discharges is suppressed ("—").
+
+## ICD-10 Code Definitions
+
+| Definition | ICD-10 CM/PCS Code(s) |
+| --- | --- |
+| Sepsis / septic shock (cohort-defining) | R65.21.x, A40.x, A41.x, A02.1, A20.7, A22.7, A26.7, A32.7, A39.2, A39.3, A39.4, A42.7, A54.86, B37.7, I76, R65.20, R65.21, T81.12XA, T81.44XA |
+| Heart failure with preserved ejection fraction (HFpEF) | I50.3 |
+| Any heart failure | I11.0, I13.0, I13.2, I50.x |
+| Renal replacement therapy | 5A1D00Z, 5A1D60Z, 5A1D70Z, 5A1D80Z, 5A1D90Z, 3E1M39Z |
+| Tracheostomy | 0B110Z4, 0B110F4, 0B113Z4, 0B113F4, 0B114Z4, 0B114F4 |
+| Cardioversion | 5A2204Z |
+| Acute myocardial infarction | I21.x, I22.x |
+| Atrial fibrillation / flutter | I48.x |
+| Cerebrovascular disease | G45.x, G46.x, H34.0, I60.x–I69.x |
+| Valvular heart disease | A52.0, I05.x–I08.x, I09.1, I09.8, I34.x–I39.x, Q23.0–Q23.3, Z95.2, Z95.4 |
+| Peripheral vascular disease | I70.x, I71.x, I73.1, I73.8, I73.9, I77.1, I79.0, I79.2, K55.1, K55.8, K55.9, Z95.8, Z95.9 |
+| Hypertension | I10, I11.x–I13.x, I15.x |
+| Chronic pulmonary disease | I27.8, I27.9, J40.x–J47.x, J60.x–J67.x, J68.4, J70.1, J70.3 |
+| Diabetes mellitus | E10.x–E14.x |
+| Chronic kidney disease | N18.1–N18.5, N18.9 |
+| Coagulopathy | D65.x–D68.x, D69.1, D69.3–D69.6 |
+| Anemia | D50.0, D50.8, D50.9, D51.x–D53.x |
+| Chronic liver disease | B18.x, I85.x, I86.4, I98.2, K70.x, K71.1, K71.3–K71.5, K71.7, K72.x–K74.x, K76.0, K76.2–K76.9, Z94.4 |
+| Smoking / tobacco use | F17.2, Z72.0 |
+| Alcohol use disorder | F10.x, E52, G62.1, I42.6, K29.2, K70.0, K70.3, K70.9, T51.x, Z50.2, Z71.4, Z72.1 |
+| Obesity | E66.x |
+| Dementia | F00.x–F03.x, F05.1, G30.x, G31.1 |
+| Malignancy | C00.x–C26.x, C30.x–C34.x, C37.x–C41.x, C43.x, C45.x–C58.x, C60.x–C76.x, C81.x–C85.x, C88.x, C90.x–C97.x |
+
+
+## Cohort Flow
+
+```{r}
+#| label: cohort-flow
+source("./scripts/cohort_flow.R")
+knitr::kable(cohort_flow_table,
+  caption = "Cohort Flow: Unweighted and Weighted (National Estimate) Counts After Each Exclusion Step")
+```
+
+## Table 1 — Baseline Characteristics
+
+```{r}
+#| label: table1-baseline
+source("./scripts/baseline.R")
+tbl_baseline
+```
+
+## Table 2 — Index-Hospitalization Outcomes
+
+```{r}
+#| label: table2-index-outcomes
+source("./scripts/index_outcomes.R")
+tbl_index_outcomes
+```
+
+## Table 3 — Adjusted Regression: 90-Day Readmission
+
+```{r}
+#| label: table3-regression
+source("./scripts/regression.R")
+tbl_regression_unadj
+tbl_regression_adj
+```
+
+## Table 4 — Adjusted Regression: In-Hospital Mortality
+
+```{r}
+#| label: table4-mortality
+source("./scripts/mortality_regression.R")
+tbl_mortality_unadj
+tbl_mortality_adj
+```
+
+## Table 5 — 90-Day Readmission Outcomes
+
+```{r}
+#| label: table5-outcomes
+source("./scripts/readmission_outcomes.R")
+tbl_readmit_outcomes
+```
+
+## Table 6 — Top 10 Readmission Diagnoses
+
+```{r}
+#| label: table6-causes
+source("./scripts/readmission_causes.R")
+knitr::kable(
+  causes_table,
+  caption = paste0(
+    "Table 6. Top 10 principal-diagnosis causes of 90-day all-cause ",
+    "readmission, overall and by heart failure phenotype (weighted %). "
+  )
+)
+```
